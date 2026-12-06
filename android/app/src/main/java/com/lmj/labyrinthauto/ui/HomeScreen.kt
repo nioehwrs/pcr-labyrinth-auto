@@ -1152,8 +1152,37 @@ private fun StrategyTab() {
                 }
             }
         }
+        item { Area3ScoreCard(context) }
         // ★凹分模式放最后（2026-11-01 用户）：总开关关闭时，卡片下面的内容整块不显示
         item { ScoreChaseCard(context) }
+    }
+}
+
+@Composable
+private fun Area3ScoreCard(context: Context) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SectionTitle("区域 3 商店后判定")
+            var minimumText by remember {
+                mutableStateOf(RerollSettings.loadArea3Minimum(context).toString())
+            }
+            OutlinedTextField(
+                value = minimumText,
+                onValueChange = { text ->
+                    if (text.isEmpty() || (text.all { it in '0'..'9' } && text.toIntOrNull() != null)) {
+                        minimumText = text
+                        RerollSettings.saveArea3Minimum(context, text.toIntOrNull() ?: 0)
+                    }
+                },
+                label = { Text("区域 3 · Boss 前最低 S") },
+                supportingText = { Text("S = 角色数 + 2 × 遗物数。低于阈值才撤退；留空或 0 关闭。") },
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
+                ),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
@@ -1166,7 +1195,7 @@ private fun StrategyTab() {
  *  · 难度是下拉框 1~5、初值 5；阈值是滑块，区间是**基础值** 23000~27000、100 一档、初值 25000，
  *    界面上显示的是「基础值 × 难度倍率」（难度 1~5 → 1.0/1.2/1.4/1.7/2.0）。
  *
- * 检测点只有一个：5 层 Boss 前的商店（节点 50701）购物之后 —— 5 层 Boss 的分数是固定的，
+ * 区域 3 另设原始 S 阈值。区域 5 检测点：5 层 Boss 前的商店（节点 50701）购物之后 —— 5 层 Boss 的分数是固定的，
  * 过了那里分数基本不会再变，没必要等打完再判断。
  */
 @Composable
@@ -1201,7 +1230,7 @@ private fun ScoreChaseCard(context: Context) {
                 // ── 子条件 1（可独立开关）──
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("条件 1 · 分数不足自动撤退", style = MaterialTheme.typography.bodyMedium)
+                        Text("条件 1 · 区域 5 分数不足自动撤退", style = MaterialTheme.typography.bodyMedium)
                         Text(
                             if (retreatOn) {
                                 "难度 $diff 时，分数 < ${fmtScore(threshold)} 就撤退重开"

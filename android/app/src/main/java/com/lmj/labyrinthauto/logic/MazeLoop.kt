@@ -386,6 +386,7 @@ object MazeLoop {
         partyAttemptKey = null
         manualTeamNodes.clear()
         stopReason = null                    // ★本局停手原因从头记（悬浮窗提示用）
+        area3Checked = false
         scoreChaseChecked = false            // ★凹分检测：每局重置（新局重新查一次）
         pendingEventRetreat = null            // ★条件 2：上局命中的断言不能带到本局
         saidLogicMode2 = false
@@ -2122,6 +2123,7 @@ object MazeLoop {
 
     /** ★凹分模式：本局是否已经查过一次（每局只查一次，避免重复读数量/重复撤退） */
     private var scoreChaseChecked = false
+    private var area3Checked = false
 
     /**
      * ★凹分模式·条件 2：**已经命中断言、等回到地图再撤**（2026-11-03 用户需求）。
@@ -5693,10 +5695,7 @@ object MazeLoop {
         if (!RerollSettings.loadScoreChaseRetreatOn(ctx)) return false
         scoreChaseChecked = true
 
-        val units = AgentApi.labUnits()
-        val ownRelics = AgentApi.labOwnRelics()
-        val unitCount = units?.optJSONArray("unitIds")?.length() ?: -1
-        val relicCount = ownRelics?.optJSONArray("relics")?.length() ?: -1
+        val (unitCount, relicCount) = scoreCounts()
         if (unitCount < 0 || relicCount < 0) {
             // 读不到就不拦（宁可打完，也别因为一次读失败白扔一局）
             AppState.addLog("[!] 凹分检测：读不到数量（角色=$unitCount 遗物=$relicCount）→ 本次不拦，继续打 Boss")
@@ -5717,6 +5716,31 @@ object MazeLoop {
         AppState.addLog("凹分检测：$base < $line → 分数不够")
         MazeRetreat.request(input, ctx, MazeRetreat.Reason.SCORE_LOW, "基础分 $base < 阈值 $line")
         return true
+    }
+
+    private suspend fun scoreCounts(): Pair<Int, Int> {
+        val units = AgentApi.labUnits()
+        val relics = AgentApi.labOwnRelics()
+        return (units?.optJSONArray("unitIds")?.length() ?: -1) to
+            (relics?.optJSONArray("relics")?.length() ?: -1)
+    }
+
+    private suspend fun checkArea3Score(input: InputBackend): Boolean {
+        if (area3Checked) return false
+        val ctx = appCtx ?: return false
+        val minimum = RerollSettings.loadArea3Minimum(ctx)
+        if (minimum == 0) return false
+        val (units, relics) = scoreCounts()
+        val s = Area3Score.score(units, relics)
+        area3Checked = true
+        if (s < 0) {
+            AppState.addLog("区域 3：角色或遗物数量不可用，本次不撤退")
+            return false
+        }
+        val retreat = Area3Score.shouldRetreat(s, minimum)
+        AppState.addLog("区域 3：S = $units + 2 × $relics = $s，阈值 $minimum → " + if (retreat) "撤退" else "继续打 Boss")
+        if (retreat) MazeRetreat.request(input, ctx, MazeRetreat.Reason.SCORE_LOW, "区域 3：S $s < $minimum")
+        return retreat
     }
 
     /** 上一次因为"地图被弹窗盖着"而没点节点的顶框名（同值只报一次，别刷屏） */
@@ -5818,6 +5842,7 @@ object MazeLoop {
         if (t != null) {
             dragCount = 0
             val nk = (t.opt("blockId") as? Number)?.toInt() ?: -1
+            if (Area3Score.checkpoint(cur, nk) && checkArea3Score(input)) return true
             val nowE = SystemClock.elapsedRealtime()
             val curB = (st.opt("blockId") as? Number)?.toInt() ?: -1
             val now = System.currentTimeMillis()

@@ -311,7 +311,7 @@ object RerollSettings {
 
     // ───────────────── ★凹分模式（2026-11-01 用户需求）─────────────────
     // 目的：监测最终分数，主动放弃那些分数不够的局。
-    // 检测点只有一处 —— **5 层 Boss 之前的商店（节点 50701）购物之后**：5 层 Boss 本身分数固定，
+    // 区域 5 检测点 —— **5 层 Boss 之前的商店（节点 50701）购物之后**：5 层 Boss 本身分数固定，
     // 过了这一关分数基本就定了，没必要等打完再看。
     // 阈值 = 基础值 × 难度倍率（难度 1~5 → 1.0 / 1.2 / 1.4 / 1.7 / 2.0）；存的是**基础值**，
     // 界面显示时再乘倍率，这样换难度不用重调滑块。
@@ -344,6 +344,15 @@ object RerollSettings {
      */
     fun scoreBaseOf(unitCount: Int, relicCount: Int): Int =
         LAB_FIXED_BASE_SCORE + SCORE_PER_UNIT * unitCount + SCORE_PER_RELIC * relicCount
+
+    /** 区域 3 独立阈值：0 为关闭，不使用区域 5 的难度倍率或滑块。 */
+    fun loadArea3Minimum(context: Context): Int =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getInt("area3MinimumS", 0).coerceAtLeast(0)
+
+    fun saveArea3Minimum(context: Context, minimum: Int) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putInt("area3MinimumS", minimum.coerceAtLeast(0)).apply()
+    }
 
     /** 总开关。默认关：关掉时策略页里连下面的子项都不显示（同「状态悬浮窗」的做法）。 */
     fun loadScoreChaseOn(context: Context): Boolean =
