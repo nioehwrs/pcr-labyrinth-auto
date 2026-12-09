@@ -77,13 +77,39 @@ object FridaInjector {
     private const val IL2CPP_READY_TIMEOUT_MS = 30_000L
 
     /**
-     * ★2026-11-24（雷电连崩反馈）：状态闸门（so r-xp + global-metadata + 前台）全满足后
-     * **再静置 2s** 才 attach —— 避开 il2cpp_init 刚完成、引擎还在跑初始化最脆弱的窗口。
-     * ★曾试过 4s：根因后来定位为「助手自己把活着的游戏杀了再重开」（见 InGameRestart.returnToTitle
-     *   ⓪前置），不是注入窗口太短 —— 4s 只是徒增每局启动时间，已回退到 2s 保留小缓冲。
-     * 与旧版"从游戏打开瞬间算 6s"的区别：那是猜时间，这是状态到位才等，好设备也不白等太多。
+     * ★★2026-12-08（issue IL112Y / IL0Q6X 两份诊断包）：**启动稳定窗口**。
+     *
+     * 现场：两份日志里游戏都在「起了 3s」被 attach，同一条日志的崩溃线索是
+     * `has died: fg TOP` / `Segmentation fault` —— attach 前存活=true，attach 时进程已经没了。
+     * 旧的「状态闸门满足后再静置 2s」正好把 attach 卡在这个死亡时刻（闸门约在起了 1s 满足）。
+     *
+     * 现在改成按**进程存活时长**判定：从第一次看到这个 pid 起，至少活满
+     * [INJECT_MIN_AGE_MS] 才 attach；等待期间每 [INJECT_STABLE_POLL_MS] 采一次存活，
+     * 中途死了就立刻返回（不再对着将死的进程 attach）。
+     * ★已是旧进程（沿用/接管正在跑的游戏）时 age 早就够 ⇒ 一帧都不多等，正常路径不受影响。
      */
-    private const val INJECT_SETTLE_MS = 2_000L
+    private const val INJECT_MIN_AGE_MS = 8_000L
+
+    /**
+     * ★观测到「启动即崩」后把窗口拉长到这么久（同一轮运行内有效，注入成功一次即回落到
+     * [INJECT_MIN_AGE_MS]）。只对**已经崩过**的机器加码，健康设备不受影响。
+     */
+    private const val INJECT_MIN_AGE_AFTER_CRASH_MS = 14_000L
+
+    /** 当前生效的启动稳定窗口（见 [INJECT_MIN_AGE_MS] / [INJECT_MIN_AGE_AFTER_CRASH_MS]） */
+    @Volatile
+    private var injectMinAgeMs = INJECT_MIN_AGE_MS
+
+    /** 启动稳定窗口内的存活采样间隔（root 常驻 shell，一次 pidof 很轻） */
+    private const val INJECT_STABLE_POLL_MS = 1_000L
+
+    /**
+     * ★连续多少次「启动稳定窗口内游戏自己崩掉」就暂停自愈。
+     *
+     * 游戏启动即崩通常不是脚本能修的（模拟器内存不足 / 机型伪装 / 游戏本身更新异常），
+     * 无限「调起 → 崩 → 再调起」只会刷屏烧电。撞满就停 2 分钟并写清该查什么，决定权交回用户。
+     */
+    private const val MAX_STARTUP_CRASHES = 3
 
     /**
      * ★2026-11-12：注入前最多等这么久「前台变成游戏」。
@@ -354,6 +380,9 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
         // ★pid 误读只报一次/局（2026-11-03，见下面 pid 校验；每拍刷屏没意义）
         var saidPidOdd = 0
         var pidChangeTries = 0           // 连续「注入撞上旧 pid」的次数（见 [InjectRecoveryPolicy.pidChanged]）
+        // ★2026-12-08（IL112Y / IL0Q6X）：连续「游戏启动即崩」（未注入就自己退出）的次数，
+        //   撞满 [MAX_STARTUP_CRASHES] 暂停自愈。注入成功一次即清零。
+        var startupCrashes = 0
 
         /** 「agent 还连着」必须同时满足：连在这个 pid 上、且这期间没发生过 kill（代际没变）。 */
         fun agentAliveFor(pid: Int): Boolean =
@@ -367,6 +396,7 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
             injectFails = 0
             injectCycles = 0
             pidChangeTries = 0
+            startupCrashes = 0
             agentLostSince = 0L
             lastReinjectAt = 0L
             reinjectN = 0
@@ -394,6 +424,7 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
             injectFails = 0
             injectCycles = 0
             pidChangeTries = 0
+            startupCrashes = 0
             agentLostSince = 0L
             lastReinjectAt = 0L
             reinjectN = 0
@@ -644,6 +675,40 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
                             continue
                         }
                         stage = "等就绪判坏进程（$readyWhy）→ 自愈杀游戏重开"
+                        // ★★2026-12-08（IL112Y / IL0Q6X）：**启动即崩**是"游戏自己起不来"，
+                        //   不是注入把进程搞挂的 —— 进程已经没了，再 force-stop 没意义；
+                        //   而且这类问题脚本修不了（模拟器内存/机型伪装/游戏更新异常）。
+                        //   连续撞满 [MAX_STARTUP_CRASHES] 就暂停自愈，把该查什么写进日志。
+                        if (readyWhy.contains("启动即崩")) {
+                            startupCrashes++
+                            // ★崩过的机器下次多等一会儿再注入（只加码崩过的机器，健康设备不变）
+                            injectMinAgeMs = INJECT_MIN_AGE_AFTER_CRASH_MS
+                            lastPid = -1
+                            if (startupCrashes >= MAX_STARTUP_CRASHES) {
+                                startupCrashes = 0
+                                AppState.addLog(
+                                    "连续 $MAX_STARTUP_CRASHES 次「游戏启动即崩」（未注入就自己退出）→ " +
+                                        "**暂停自愈 ${CYCLE_PAUSE_MS / 1000}s**。这不是注入导致的，常见原因：" +
+                                        "模拟器内存/CPU 不足、机型伪装（如把真机型号给模拟器）、" +
+                                        "游戏更新后资源异常。请先确认模拟器配置后重开「一键黎明界」。",
+                                )
+                                AppState.setFridaStatus("游戏启动即崩 ×$MAX_STARTUP_CRASHES，已暂停自愈 2 分钟")
+                                var paused = 0L
+                                while (paused < CYCLE_PAUSE_MS && autoRecover) {
+                                    delay(1_000)
+                                    paused += 1_000
+                                }
+                                continue
+                            }
+                            AppState.addLog(
+                                "游戏启动即崩（第 $startupCrashes/$MAX_STARTUP_CRASHES 次）：未注入就退出 → 重新调起",
+                            )
+                            launchTries = 0
+                            forceLaunch = true        // 进程已经没了，只需重新调起
+                            stalePid = -1             // 没有我们自己杀出来的残留（别把回收后的 pid 当残留）
+                            continue
+                        }
+                        startupCrashes = 0
                         launchTries = 0
                         selfKill = true                  // 自己杀的 ⇒ 下拍必须自己拉起（见 [selfKill]）
                         GameProcess.kill()
@@ -696,6 +761,8 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
                     stalePid = -1
                     boundPid = pid
                     boundGen = GameProcess.kills     // 之后任何一次 kill 都会让这条连接失效
+                    startupCrashes = 0               // 注入成功一次 ⇒ 启动崩溃计数与加码窗口一起回落
+                    injectMinAgeMs = INJECT_MIN_AGE_MS
                     stage = "已注入 pid=$pid，等 agent 回连"
                     AppState.addLog("已让运行组件把 agent 注入进 pid=$pid（脚本 ${agent.length()} 字节）")
                     AppState.setFridaStatus("注入完成，等 agent 回连…")
@@ -896,23 +963,19 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
             if (pkg.isNotEmpty()) {
                 fgOk = waitFrontGame(pkg, FRONT_WAIT_BEFORE_INJECT_MS)
             }
-            // ★★2026-11-24（雷电连崩反馈）：状态判据全满足后**再静置 [INJECT_SETTLE_MS]**才注入 ——
-            //   映射/前台只是"初始化基本就位"，引擎最初 2~3s 仍是最脆弱窗口（11-24 雷电三次
-            //   都在"起了 3s → 立即注入"时进程直接 died: fore TOP；旧做法"从打开瞬间算 6s"
-            //   被用户否掉：死板、好设备白等）。这里保留状态判据、只在它刚满足时加 2s 缓冲。
-            delay(INJECT_SETTLE_MS)
-            // 静置期间崩了 ⇒ 别再 attach（那正是 "Unable to write to process memory: No such process"）
-            // verifyMainPid：null=pidof 超时不确定（别误判成死）；false=真没了；true=还在。
-            val alive = if (pkg.isNotEmpty()) verifyMainPid(pid, pkg) else fastPid(pkg) == pid
-            if (alive == false) {
-                val why = "注入静置 ${INJECT_SETTLE_MS}ms 期间游戏进程 $pid 退出（r-xp/前台刚就绪就崩）"
-                AppState.addLog(why)
-                AppState.setFridaStatus(why.take(60))
-                return why
+            // ★★2026-12-08（IL112Y / IL0Q6X 诊断包）：不再"静置固定 2s"，改为**启动稳定窗口**——
+            //   两份日志里游戏都在「起了 3s」被 attach，同刻 `has died: fg TOP` / `Segmentation fault`；
+            //   固定 2s 恰好把 attach 落在游戏自己崩溃的时刻。现在按存活时长判定，
+            //   中途死掉立刻返回（不 attach），交给上层换 pid + 启动崩溃计数。
+            val stableWhy = awaitStartupStable(pid, startedAt, pkg)
+            if (stableWhy != null) {
+                AppState.addLog(stableWhy)
+                AppState.setFridaStatus(stableWhy.take(60))
+                return stableWhy
             }
             AppState.addLog(
                 "$KEY_SO 已映射（游戏起了 ${ms / 1000}s）+ 前台${if (pkg.isEmpty()) "?" else if (fgOk) "=游戏" else "仍不是游戏（照常注入）"}" +
-                    " → 静置 ${INJECT_SETTLE_MS / 1000}s 后注入（il2cpp 就绪由 agent 自己等）",
+                    " → 已过启动稳定窗口，注入",
             )
             return null
         }
@@ -925,6 +988,36 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
             return "游戏刚起来（时间兜底闸门），下轮再看"
         }
         return null
+    }
+
+    /**
+     * ★★2026-12-08（issue IL112Y / IL0Q6X）：**启动稳定窗口**。
+     *
+     * 「能注入」的状态闸门（r-xp + global-metadata + 前台）大约在游戏起了 1s 就满足，
+     * 而两份诊断包显示游戏真正崩溃的时刻都在起了 3s 左右 —— 旧实现"闸门满足后静置 2s"
+     * 正好把 attach 落在崩溃那一刻（`attach 前存活=true` → attach 时 `No such process`）。
+     *
+     * 现在从**第一次看到这个 pid** 起算，至少活满 [INJECT_MIN_AGE_MS] 才放行；
+     * 等待中每 [INJECT_STABLE_POLL_MS] 采一次存活，进程没了就立刻返回原因
+     * （判据文案走 [InjectRecoveryPolicy.badProcess]，由上层决定换 pid / 计数）。
+     *
+     * ★已是老进程（沿用现有注入、接管正在跑的游戏）时 age 早就够 ⇒ 立即返回 null，零额外等待。
+     *
+     * @return null = 可以 attach；非 null = 进程在启动窗口内死了（人话）
+     */
+    private suspend fun awaitStartupStable(pid: Int, startedAt: Long, pkg: String): String? {
+        val need = injectMinAgeMs
+        while (true) {
+            val age = SystemClock.elapsedRealtime() - startedAt
+            if (age >= need) return null
+            // verifyMainPid：null = pidof 超时（不确定，别当死）；false = 真没了；true = 还在
+            val alive = if (pkg.isNotEmpty()) verifyMainPid(pid, pkg) else fastPid(pkg) == pid
+            if (alive == false) {
+                return "启动即崩：游戏进程 $pid 在起了 ${age / 1000}s 时退出" +
+                    "（未注入，稳定窗口 ${need / 1000}s）"
+            }
+            delay(INJECT_STABLE_POLL_MS)
+        }
     }
 
     /**
@@ -1045,7 +1138,7 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
                     if (md.out.contains("global-metadata.dat")) {
                         AppState.addLog(
                             "…$KEY_SO 已映射 + global-metadata 已加载" +
-                                "（+${SystemClock.elapsedRealtime() - md0}ms）→ 可注入状态（静置 ${INJECT_SETTLE_MS / 1000}s 后 attach）",
+                                "（+${SystemClock.elapsedRealtime() - md0}ms）→ 可注入状态（随后过启动稳定窗口再 attach）",
                         )
                         return null
                     }

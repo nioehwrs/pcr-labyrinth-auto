@@ -16,6 +16,8 @@ class InjectRecoveryPolicyTest {
             // ★0.6.20 诊断包里连等 4 轮的那句，旧判据漏了它
             "起游戏后 15s 内 libil2cpp.so 一直没映射（进程卡死/闪退残留）",
             "等 libil2cpp.so 映射超时（120s；最后输出：）",
+            // ★2026-12-08（IL112Y / IL0Q6X）：启动稳定窗口内游戏自己崩了
+            "启动即崩：游戏进程 28077 在起了 3s 时退出（未注入，稳定窗口 8s）",
         ).forEach { assertTrue(it, InjectRecoveryPolicy.badProcess(it)) }
     }
 

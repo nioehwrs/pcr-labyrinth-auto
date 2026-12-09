@@ -17,7 +17,10 @@ object InjectRecoveryPolicy {
         why.contains("僵死") ||
             why.contains("提前退出") ||
             why.contains("一直没映射") ||
-            why.contains("映射超时")
+            why.contains("映射超时") ||
+            // ★2026-12-08：启动稳定窗口内进程自己崩了（IL112Y / IL0Q6X）——
+            //   进程已经没了，无需再 kill，但必须走"换 pid / 计数保护"这条坏进程路径。
+            why.contains("启动即崩")
 
     /**
      * 注入失败时：true = 其实只是「进程换代」—— attach 打到了上一局已死的旧 pid，
